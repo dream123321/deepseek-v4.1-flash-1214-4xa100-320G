@@ -1,0 +1,260 @@
+diff --git a/vllm/v1/core/sched/dsv41_fixed_policy.py b/vllm/v1/core/sched/dsv41_fixed_policy.py
+index ee52171..e46c37a 100644
+--- a/vllm/v1/core/sched/dsv41_fixed_policy.py
++++ b/vllm/v1/core/sched/dsv41_fixed_policy.py
+@@ -348,8 +348,11 @@ class FixedHistoryPolicy:
+                     else max(min_pos, cur_ks[i])
+                     for i in range(b_cnt)
+                 ]
++                uniform_only = (
++                    os.environ.get("VLLM_DSV41_COHORT_UNIFORM_K", "0") == "1"
++                )
+                 cands: list[list[int]] = []
+-                if allowed_pos:
++                if allowed_pos and not uniform_only:
+                     cands.append(mix_pos)
+                 obs_cnt = sum(
+                     1
+@@ -381,10 +384,13 @@ class FixedHistoryPolicy:
+                         )
+                     best_cand = max(cands, key=_batch_tps)
+                     # Evaluate against retained prev_ks (if all in-graph) to prevent jitter.
+-                    prev_in_graph = all(
+-                        (not self.graph_index.enabled)
+-                        or self.graph_index.in_graph(concurrency, kv)
+-                        for kv in prev_ks
++                    prev_in_graph = (
++                        (not uniform_only or len(set(prev_ks)) <= 1)
++                        and all(
++                            (not self.graph_index.enabled)
++                            or self.graph_index.in_graph(concurrency, kv)
++                            for kv in prev_ks
++                        )
+                     )
+                     if prev_in_graph and _batch_tps(best_cand) <= _batch_tps(prev_ks) * 1.015:
+                         chosen_ks = [
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index d3b799a..11b4fe1 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable
+@@ -442,6 +443,17 @@ class Scheduler(SchedulerInterface):
+         # prefill batch fully drained the waiting queue. Prefill throttling
+         # is disabled in this case.
+         self.prefill_capacity_bound = False
++        self._protect_decode_always = (
++            os.environ.get("VLLM_DSV41_PROTECT_DECODE_ALWAYS", "0") == "1"
++        )
++        self._waiting_reserve_tokens = max(
++            0, int(os.environ.get("VLLM_DSV41_WAITING_RESERVE_TOKENS", "0") or 0)
++        )
++        self._waiting_reserve_blocked = False
++        self._last_waiting_sig: tuple[object, ...] = ()
++        self._sjf_prefill = (
++            os.environ.get("VLLM_DSV41_SJF_PREFILL", "0") == "1"
++        )
+         self.scheduler_reserve_full_isl = (
+             self.scheduler_config.scheduler_reserve_full_isl
+         )
+@@ -818,7 +830,8 @@ class Scheduler(SchedulerInterface):
+         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
+         # all prefill compute unless saturated.
+         defer_prefills = (
+-            throttle_prefills and not self.prefill_capacity_bound
++            throttle_prefills
++            and (self._protect_decode_always or not self.prefill_capacity_bound)
+         ) and any(not r.is_prefill_chunk for r in self.running)
+ 
+         history_limits = {}
+@@ -844,13 +857,20 @@ class Scheduler(SchedulerInterface):
+                     )()
+                 ]
+                 num_running, num_waiting = self.get_request_counts()
+-                history_limits.update(
+-                    self.dsv41_history_policy.choose(
+-                        eligible,
+-                        min(self.max_num_running_reqs, num_running + num_waiting),
+-                        self.running,
+-                    )
++                chosen_map = self.dsv41_history_policy.choose(
++                    eligible,
++                    min(self.max_num_running_reqs, num_running + num_waiting),
++                    self.running,
+                 )
++                history_limits.update(chosen_map)
++                if (
++                    chosen_map
++                    and len(history_limits) >= 2
++                    and os.environ.get("VLLM_DSV41_COHORT_UNIFORM_K", "0") == "1"
++                ):
++                    u_k = next(iter(chosen_map.values()))
++                    for rid_k in list(history_limits):
++                        history_limits[rid_k] = u_k
+ 
+         # `long_prefill_token_threshold` exists to stop a long prefill from
+         # starving other requests of the token budget. When it is the only
+@@ -869,6 +889,44 @@ class Scheduler(SchedulerInterface):
+                 long_prefill_token_threshold, input_budget // num_eligible_reqs
+             )
+ 
++        waiting_head_id = next(
++            (next(iter(q)).request_id for q in (self.kv_holding_waiting, self.async_kv_waiting, self.waiting) if q),
++            None,
++        )
++        waiting_window_ids = tuple(
++            r.request_id for r in itertools.islice(self.waiting, 16)
++        )
++        waiting_sig = (num_waiting, len(self.waiting), waiting_head_id, waiting_window_ids)
++        if self.finished_req_ids or waiting_sig != self._last_waiting_sig:
++            self._waiting_reserve_blocked = False
++            self._last_waiting_sig = waiting_sig
++        active_waiting_reserve = (
++            self._waiting_reserve_tokens
++            if (
++                self._waiting_reserve_tokens > 0
++                and not defer_prefills
++                and num_waiting > 0
++                and not self._waiting_reserve_blocked
++            )
++            else 0
++        )
++        running_prefills_scheduled = 0
++        if self._sjf_prefill and not defer_prefills and len(self.running) > 1:
++            # Schedule active decodes first (preserving FCFS tail-preemption
++            # safety so mid-decode streams are never skipped or tail-popped),
++            # then order in-progress cold prefills by shortest remaining
++            # prompt tokens (SRPT/SJF) so 4K-50K prompts never starve behind
++            # 4x 200K+ cold behemoths.
++            self.running.sort(
++                key=lambda r: (
++                    1 if r.is_prefill_chunk else 0,
++                    max(0, r.num_prompt_tokens - r.num_computed_tokens)
++                    if r.is_prefill_chunk
++                    else 0,
++                    r.arrival_time,
++                )
++            )
++
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -895,6 +953,15 @@ class Scheduler(SchedulerInterface):
+                 req_index += 1
+                 continue
+ 
++            if (
++                active_waiting_reserve > 0
++                and request.is_prefill_chunk
++                and running_prefills_scheduled > 0
++                and token_budget <= active_waiting_reserve
++            ):
++                req_index += 1
++                continue
++
+             if self._ec_transfer_pending(
+                 request, request.num_computed_tokens - request.num_output_placeholders
+             ):
+@@ -925,6 +992,17 @@ class Scheduler(SchedulerInterface):
+             num_new_tokens = min(
+                 num_new_tokens, token_budget, input_budget - draft_slots
+             )
++            if (
++                active_waiting_reserve > 0
++                and request.is_prefill_chunk
++                and running_prefills_scheduled > 0
++                and token_budget - num_new_tokens < active_waiting_reserve
++            ):
++                avail_prefill = token_budget - active_waiting_reserve
++                if avail_prefill < 128:
++                    req_index += 1
++                    continue
++                num_new_tokens = (avail_prefill // 128) * 128
+ 
+             # Make sure the input position does not exceed the max model len.
+             # This is necessary when using spec decoding.
+@@ -1107,6 +1185,8 @@ class Scheduler(SchedulerInterface):
+             # Schedule the request.
+             scheduled_running_reqs.append(request)
+             prefill_scheduled |= request.is_prefill_chunk
++            if request.is_prefill_chunk:
++                running_prefills_scheduled += 1
+             request_id = request.request_id
+             req_to_new_blocks[request_id] = new_blocks
+             num_scheduled_tokens[request_id] = num_new_tokens
+@@ -1825,6 +1905,17 @@ class Scheduler(SchedulerInterface):
+             if not defer_prefills:
+                 _, num_waiting = self.get_request_counts()
+                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
++            if active_waiting_reserve > 0:
++                has_pending_lookup = any(
++                    r.status != RequestStatus.WAITING
++                    for q in (self.kv_holding_waiting, self.async_kv_waiting, self.waiting)
++                    for r in q
++                )
++                self._waiting_reserve_blocked = (
++                    not scheduled_new_reqs
++                    and not step_started_kv_loads
++                    and not has_pending_lookup
++                )
+ 
+         # Check if the scheduling constraints are satisfied.
+         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+@@ -1916,6 +2007,27 @@ class Scheduler(SchedulerInterface):
+             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                 len(num_scheduled_tokens)
+             ]
++        if (
++            drafts_needed
++            and num_spec_tokens_to_schedule >= 1
++            and self.dsv41_history_policy is not None
++            and self.dsv41_history_policy.graph_index.enabled
++            and len(self.running) >= 2
++        ):
++            # P2: Cap DSpark draft steps to max width verifiable in-graph at
++            # upcoming concurrency (with 1-request finish slack). Eliminates
++            # wasted 600K-context serial draft steps when c>=12 (k<=2),
++            # c>=18 (k<=1), or c>=34 (k=0), even with structured outputs.
++            allow_k0 = os.environ.get("VLLM_DSV41_ALLOW_K0", "0") == "1"
++            next_conc = max(1, len(self.running) - 1)
++            graph_cap_k = self.dsv41_history_policy.graph_index.max_k_in_graph(
++                next_conc, allow_k0
++            )
++            if graph_cap_k <= 0:
++                drafts_needed = False
++                num_spec_tokens_to_schedule = 0
++            elif graph_cap_k < num_spec_tokens_to_schedule:
++                num_spec_tokens_to_schedule = graph_cap_k
+         if (
+             drafts_needed
+             and num_spec_tokens_to_schedule >= 1
+@@ -3156,10 +3268,21 @@ class Scheduler(SchedulerInterface):
+         if len(slots) < 2:
+             return
+ 
+-        # Deepest cached prefix first, arrival order breaking ties.
++        # Deepest cached prefix first (or shortest remaining uncached tokens
++        # first when SJF prefill is active), arrival order breaking ties.
+         get_num_cached = self.kv_cache_manager.get_num_cached_tokens
+         cached = {i: get_num_cached(head[i]) for i in slots}
+-        order = sorted(slots, key=lambda i: (-cached[i], i))
++        if self._sjf_prefill:
++            order = sorted(
++                slots,
++                key=lambda i: (
++                    max(0, head[i].num_prompt_tokens - cached[i]),
++                    -cached[i],
++                    i,
++                ),
++            )
++        else:
++            order = sorted(slots, key=lambda i: (-cached[i], i))
+         if order == slots:
+             return
+ 

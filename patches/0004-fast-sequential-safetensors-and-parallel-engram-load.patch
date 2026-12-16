@@ -1,0 +1,68 @@
+diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
+index f79dca7..64489c6 100644
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -1190,10 +1190,34 @@ def safetensors_weights_iterator(
+                 )
+             yield from unflattened_state_dict.items()
+         else:
++            ordered_keys: list[str] | None = None
++            try:
++                with open(st_file, "rb") as raw_f:
++                    hdr_len = int.from_bytes(raw_f.read(8), "little")
++                    hdr = json.loads(raw_f.read(hdr_len))
++                    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
++                        try:
++                            os.posix_fadvise(raw_f.fileno(), 0, 0, os.POSIX_FADV_SEQUENTIAL)
++                        except OSError:
++                            pass
++                ordered_keys = sorted(
++                    (
++                        k
++                        for k, v in hdr.items()
++                        if k != "__metadata__"
++                        and isinstance(v, dict)
++                        and "data_offsets" in v
++                        and not should_skip_weight(k, local_expert_ids)
++                    ),
++                    key=lambda k: hdr[k]["data_offsets"][0],
++                )
++            except Exception:
++                ordered_keys = None
+             with safe_open(st_file, framework="pt") as f:
+-                for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
+-                        continue
++                iter_keys = ordered_keys if ordered_keys is not None else (
++                    name for name in f.keys() if not should_skip_weight(name, local_expert_ids)
++                )
++                for name in iter_keys:
+                     param = f.get_tensor(name)
+                     yield name, param
+ 
+diff --git a/vllm/models/deepseek_v41/common/engram.py b/vllm/models/deepseek_v41/common/engram.py
+index 73b03ad..681c22e 100644
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -1058,7 +1058,20 @@ def _stream_copy_engram(dst: torch.Tensor, src: torch.Tensor) -> None:
+     row_bytes = src.stride(0) * src.element_size()
+     rows_per_chunk = max((1 << 30) // row_bytes, 1)
+     prev_threads = torch.get_num_threads()
+-    torch.set_num_threads(1)
++    load_threads = max(
++        1,
++        min(
++            6,
++            int(
++                os.environ.get(
++                    "VLLM_DSV41_ENGRAM_LOAD_THREADS",
++                    os.environ.get("VLLM_DSV41_ENGRAM_CPU_THREADS", "6"),
++                )
++                or 6
++            ),
++        ),
++    )
++    torch.set_num_threads(load_threads)
+     dst_u8 = (
+         dst.view(torch.uint8)
+         if not dst.is_cuda and dst.element_size() == 1

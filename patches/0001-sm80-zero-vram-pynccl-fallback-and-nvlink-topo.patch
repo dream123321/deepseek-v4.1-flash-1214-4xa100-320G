@@ -1,0 +1,146 @@
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 7b5eacc..474f6e9 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -641,8 +641,25 @@ class CudaCommunicator(DeviceCommunicatorBase):
+     ) -> torch.Tensor:
+         world_size = self.world_size
+         pynccl_comm = self.pynccl_comm
+-        assert pynccl_comm is not None
+-        assert not pynccl_comm.disabled, "reduce_scatterv requires PyNccl"
++        if pynccl_comm is None or pynccl_comm.disabled:
++            # Fallback to torch.distributed (0 extra VRAM)
++            d = dim + input_.dim() if dim < 0 else dim
++            buf = input_.contiguous().clone()
++            torch.distributed.all_reduce(buf, group=self.device_group)
++            if sizes is None:
++                chunk = buf.size(d) // self.world_size
++                start = self.rank_in_group * chunk
++                end = start + chunk
++            else:
++                start = sum(sizes[: self.rank_in_group])
++                end = start + sizes[self.rank_in_group]
++            slc = [slice(None)] * buf.ndim
++            slc[d] = slice(start, end)
++            res = buf[tuple(slc)].contiguous()
++            if output is None:
++                return res
++            output.copy_(res)
++            return output
+         if dim < 0:
+             # Convert negative dim to positive.
+             dim += input_.dim()
+@@ -998,7 +1015,64 @@ class CudaCommunicator(DeviceCommunicatorBase):
+                     return outs
+ 
+         pynccl_comm = self.pynccl_comm
+-        assert pynccl_comm is not None and not pynccl_comm.disabled
++        if pynccl_comm is None or pynccl_comm.disabled:
++            # Fallback to torch.distributed (reuses existing ProcessGroupNCCL with 0 extra VRAM)
++            def _all_gatherv_dist(inp: torch.Tensor, sz: list[int] | None):
++                inp_c = inp.contiguous()
++                if sz is None:
++                    out = torch.empty(
++                        (inp_c.size(0) * world_size,) + inp_c.size()[1:],
++                        dtype=inp_c.dtype,
++                        device=inp_c.device,
++                    )
++                    torch.distributed.all_gather_into_tensor(
++                        out, inp_c, group=self.device_group
++                    )
++                    return out
++                assert len(sz) == world_size
++                assert inp_c.shape[0] == sz[self.rank_in_group], (
++                    f"{inp_c.shape[0]} != {sz[self.rank_in_group]}"
++                )
++                max_s = max(sz)
++                if max_s == 0:
++                    return torch.empty(
++                        (0,) + inp_c.size()[1:],
++                        dtype=inp_c.dtype,
++                        device=inp_c.device,
++                    )
++                if inp_c.size(0) < max_s:
++                    padded = torch.empty(
++                        (max_s,) + inp_c.size()[1:],
++                        dtype=inp_c.dtype,
++                        device=inp_c.device,
++                    )
++                    if inp_c.size(0) > 0:
++                        padded[: inp_c.size(0)].copy_(inp_c)
++                else:
++                    padded = inp_c
++                gathered = torch.empty(
++                    (world_size, max_s) + inp_c.size()[1:],
++                    dtype=inp_c.dtype,
++                    device=inp_c.device,
++                )
++                torch.distributed.all_gather_into_tensor(
++                    gathered, padded, group=self.device_group
++                )
++                out = torch.empty(
++                    (sum(sz),) + inp_c.size()[1:],
++                    dtype=inp_c.dtype,
++                    device=inp_c.device,
++                )
++                off = 0
++                for r, s in enumerate(sz):
++                    if s > 0:
++                        out[off : off + s].copy_(gathered[r, :s])
++                        off += s
++                return out
++
++            if isinstance(input_, torch.Tensor):
++                return _all_gatherv_dist(input_, sizes)
++            return [_all_gatherv_dist(inp, sizes) for inp in input_]
+ 
+         # Symmetric memory is only used when all ranks have uniform sizes.
+         # ncclCommWindowRegister is collective: asymmetric pool allocations
+diff --git a/vllm/distributed/device_communicators/pynccl_wrapper.py b/vllm/distributed/device_communicators/pynccl_wrapper.py
+index 3c9bcdf..1a798bb 100644
+--- a/vllm/distributed/device_communicators/pynccl_wrapper.py
++++ b/vllm/distributed/device_communicators/pynccl_wrapper.py
+@@ -430,12 +430,9 @@ class NCCLLibrary:
+                         # Only used to enrich error messages.
+                         continue
+                     elif func.name in ("ncclCommSuspend", "ncclCommResume"):
+-                        # RCCL doesn't export these; NCCL >= 2.29.7 does, and
+-                        # vLLM's CUDA path already requires that version.
+-                        # PyNcclCommunicator checks has_symbol() before
+-                        # calling either.
+-                        if current_platform.is_rocm():
+-                            continue
++                        # Optional on RCCL and NCCL < 2.29.7 (e.g. 2.29.3+cu129);
++                        # PyNcclCommunicator checks has_symbol() before calling either.
++                        continue
+                     raise
+             NCCLLibrary.path_to_dict_mapping[so_file] = _funcs
+         self._funcs = NCCLLibrary.path_to_dict_mapping[so_file]
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
+index 245fb23..639ae70 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
+@@ -3381,6 +3381,11 @@ def ampere_peer_topology() -> str | None:
+     comm = getattr(tp_group.device_communicator, "ca_comm", None)
+     if comm is not None and not comm.disabled and comm.fully_connected:
+         return "nvlink"
++    topo_override = (
++        os.environ.get("VLLM_DSV41_AMPERE_PEER_TOPOLOGY", "").strip().lower()
++    )
++    if topo_override == "nvlink":
++        return "nvlink"
+     pcie_opt = (
+         os.environ.get("VLLM_DSV41_AMPERE_PCIE_COLLECTIVES", "0").strip().lower()
+     )
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/row_shard.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/row_shard.py
+index cdec5d5..c65a906 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/row_shard.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/row_shard.py
+@@ -100,7 +100,6 @@ def prefill_row_sharding_supported(
+         and dcp_world_size == 1
+         and not use_pcp
+         and tp_size > 1
+-        and not envs.VLLM_DISABLE_PYNCCL
+         and not envs.VLLM_USE_NCCL_SYMM_MEM
+         and not envs.VLLM_BATCH_INVARIANT
+         and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL

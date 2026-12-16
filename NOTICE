@@ -1,0 +1,26 @@
+DeepSeek-V4.1-Flash-1214 4xA100-80GB High-Cache, High-Prefill & High-Decode Solution
+Copyright 2026 Contributors
+
+This repository provides patches, runtime configurations, and orchestration scripts
+built on top of the following upstream open-source projects:
+
+1. canoziia/vllm-sm80 (https://github.com/canoziia/vllm-sm80)
+   - License: Apache License 2.0
+   - Base commit: e9a12a2 (vllm-sm80 engine) / b323be8 (LMCache 0001..0014 patch series)
+   - Upstream contribution: SM80 (NVIDIA Ampere A100) MXFP4/NVFP4 specialized decode
+     kernels, 4-source-layer sparse Host-RAM KV offload (`host_kv_offload.py`),
+     Engram CPU offload, DSpark-5 adaptive speculative verification policy, and
+     LMCache v0.5.5 engine-driven `/dev/shm` integration patches.
+
+2. vLLM (https://github.com/vllm-project/vllm)
+   - License: Apache License 2.0
+   - Copyright: The vLLM team and contributors.
+
+3. LMCache (https://github.com/LMCache/LMCache)
+   - License: Apache License 2.0
+   - Version: v0.5.5 (commit 05a013b2)
+   - Copyright: The LMCache team and contributors.
+
+4. DeepSeek-V4.1-Flash (`DeepSeek-V4.1-Flash-1214`)
+   - Model weights by DeepSeek-AI, subject to the official DeepSeek Model License.
+   - No model weights are distributed in this repository.

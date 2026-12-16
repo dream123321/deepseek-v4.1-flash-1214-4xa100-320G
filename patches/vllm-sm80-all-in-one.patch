@@ -1,0 +1,516 @@
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+index 7b5eacc..474f6e9 100644
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -641,8 +641,25 @@ class CudaCommunicator(DeviceCommunicatorBase):
+     ) -> torch.Tensor:
+         world_size = self.world_size
+         pynccl_comm = self.pynccl_comm
+-        assert pynccl_comm is not None
+-        assert not pynccl_comm.disabled, "reduce_scatterv requires PyNccl"
++        if pynccl_comm is None or pynccl_comm.disabled:
++            # Fallback to torch.distributed (0 extra VRAM)
++            d = dim + input_.dim() if dim < 0 else dim
++            buf = input_.contiguous().clone()
++            torch.distributed.all_reduce(buf, group=self.device_group)
++            if sizes is None:
++                chunk = buf.size(d) // self.world_size
++                start = self.rank_in_group * chunk
++                end = start + chunk
++            else:
++                start = sum(sizes[: self.rank_in_group])
++                end = start + sizes[self.rank_in_group]
++            slc = [slice(None)] * buf.ndim
++            slc[d] = slice(start, end)
++            res = buf[tuple(slc)].contiguous()
++            if output is None:
++                return res
++            output.copy_(res)
++            return output
+         if dim < 0:
+             # Convert negative dim to positive.
+             dim += input_.dim()
+@@ -998,7 +1015,64 @@ class CudaCommunicator(DeviceCommunicatorBase):
+                     return outs
+ 
+         pynccl_comm = self.pynccl_comm
+-        assert pynccl_comm is not None and not pynccl_comm.disabled
++        if pynccl_comm is None or pynccl_comm.disabled:
++            # Fallback to torch.distributed (reuses existing ProcessGroupNCCL with 0 extra VRAM)
++            def _all_gatherv_dist(inp: torch.Tensor, sz: list[int] | None):
++                inp_c = inp.contiguous()
++                if sz is None:
++                    out = torch.empty(
++                        (inp_c.size(0) * world_size,) + inp_c.size()[1:],
++                        dtype=inp_c.dtype,
++                        device=inp_c.device,
++                    )
++                    torch.distributed.all_gather_into_tensor(
++                        out, inp_c, group=self.device_group
++                    )
++                    return out
++                assert len(sz) == world_size
++                assert inp_c.shape[0] == sz[self.rank_in_group], (
++                    f"{inp_c.shape[0]} != {sz[self.rank_in_group]}"
++                )
++                max_s = max(sz)
++                if max_s == 0:
++                    return torch.empty(
++                        (0,) + inp_c.size()[1:],
++                        dtype=inp_c.dtype,
++                        device=inp_c.device,
++                    )
++                if inp_c.size(0) < max_s:
++                    padded = torch.empty(
++                        (max_s,) + inp_c.size()[1:],
++                        dtype=inp_c.dtype,
++                        device=inp_c.device,
++                    )
++                    if inp_c.size(0) > 0:
++                        padded[: inp_c.size(0)].copy_(inp_c)
++                else:
++                    padded = inp_c
++                gathered = torch.empty(
++                    (world_size, max_s) + inp_c.size()[1:],
++                    dtype=inp_c.dtype,
++                    device=inp_c.device,
++                )
++                torch.distributed.all_gather_into_tensor(
++                    gathered, padded, group=self.device_group
++                )
++                out = torch.empty(
++                    (sum(sz),) + inp_c.size()[1:],
++                    dtype=inp_c.dtype,
++                    device=inp_c.device,
++                )
++                off = 0
++                for r, s in enumerate(sz):
++                    if s > 0:
++                        out[off : off + s].copy_(gathered[r, :s])
++                        off += s
++                return out
++
++            if isinstance(input_, torch.Tensor):
++                return _all_gatherv_dist(input_, sizes)
++            return [_all_gatherv_dist(inp, sizes) for inp in input_]
+ 
+         # Symmetric memory is only used when all ranks have uniform sizes.
+         # ncclCommWindowRegister is collective: asymmetric pool allocations
+diff --git a/vllm/distributed/device_communicators/pynccl_wrapper.py b/vllm/distributed/device_communicators/pynccl_wrapper.py
+index 3c9bcdf..1a798bb 100644
+--- a/vllm/distributed/device_communicators/pynccl_wrapper.py
++++ b/vllm/distributed/device_communicators/pynccl_wrapper.py
+@@ -430,12 +430,9 @@ class NCCLLibrary:
+                         # Only used to enrich error messages.
+                         continue
+                     elif func.name in ("ncclCommSuspend", "ncclCommResume"):
+-                        # RCCL doesn't export these; NCCL >= 2.29.7 does, and
+-                        # vLLM's CUDA path already requires that version.
+-                        # PyNcclCommunicator checks has_symbol() before
+-                        # calling either.
+-                        if current_platform.is_rocm():
+-                            continue
++                        # Optional on RCCL and NCCL < 2.29.7 (e.g. 2.29.3+cu129);
++                        # PyNcclCommunicator checks has_symbol() before calling either.
++                        continue
+                     raise
+             NCCLLibrary.path_to_dict_mapping[so_file] = _funcs
+         self._funcs = NCCLLibrary.path_to_dict_mapping[so_file]
+diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
+index f79dca7..64489c6 100644
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -1190,10 +1190,34 @@ def safetensors_weights_iterator(
+                 )
+             yield from unflattened_state_dict.items()
+         else:
++            ordered_keys: list[str] | None = None
++            try:
++                with open(st_file, "rb") as raw_f:
++                    hdr_len = int.from_bytes(raw_f.read(8), "little")
++                    hdr = json.loads(raw_f.read(hdr_len))
++                    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
++                        try:
++                            os.posix_fadvise(raw_f.fileno(), 0, 0, os.POSIX_FADV_SEQUENTIAL)
++                        except OSError:
++                            pass
++                ordered_keys = sorted(
++                    (
++                        k
++                        for k, v in hdr.items()
++                        if k != "__metadata__"
++                        and isinstance(v, dict)
++                        and "data_offsets" in v
++                        and not should_skip_weight(k, local_expert_ids)
++                    ),
++                    key=lambda k: hdr[k]["data_offsets"][0],
++                )
++            except Exception:
++                ordered_keys = None
+             with safe_open(st_file, framework="pt") as f:
+-                for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
+-                        continue
++                iter_keys = ordered_keys if ordered_keys is not None else (
++                    name for name in f.keys() if not should_skip_weight(name, local_expert_ids)
++                )
++                for name in iter_keys:
+                     param = f.get_tensor(name)
+                     yield name, param
+ 
+diff --git a/vllm/models/deepseek_v41/common/engram.py b/vllm/models/deepseek_v41/common/engram.py
+index 73b03ad..681c22e 100644
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -1058,7 +1058,20 @@ def _stream_copy_engram(dst: torch.Tensor, src: torch.Tensor) -> None:
+     row_bytes = src.stride(0) * src.element_size()
+     rows_per_chunk = max((1 << 30) // row_bytes, 1)
+     prev_threads = torch.get_num_threads()
+-    torch.set_num_threads(1)
++    load_threads = max(
++        1,
++        min(
++            6,
++            int(
++                os.environ.get(
++                    "VLLM_DSV41_ENGRAM_LOAD_THREADS",
++                    os.environ.get("VLLM_DSV41_ENGRAM_CPU_THREADS", "6"),
++                )
++                or 6
++            ),
++        ),
++    )
++    torch.set_num_threads(load_threads)
+     dst_u8 = (
+         dst.view(torch.uint8)
+         if not dst.is_cuda and dst.element_size() == 1
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
+index 245fb23..639ae70 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/all_reduce.py
+@@ -3381,6 +3381,11 @@ def ampere_peer_topology() -> str | None:
+     comm = getattr(tp_group.device_communicator, "ca_comm", None)
+     if comm is not None and not comm.disabled and comm.fully_connected:
+         return "nvlink"
++    topo_override = (
++        os.environ.get("VLLM_DSV41_AMPERE_PEER_TOPOLOGY", "").strip().lower()
++    )
++    if topo_override == "nvlink":
++        return "nvlink"
+     pcie_opt = (
+         os.environ.get("VLLM_DSV41_AMPERE_PCIE_COLLECTIVES", "0").strip().lower()
+     )
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py
+index 1f8b368..b655d7d 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py
+@@ -1010,14 +1010,15 @@ class DSV41HostKVOffloadManager:
+                 if r_end > num_decodes:
+                     state_ids = self.request_state_indices[num_decodes:r_end].tolist()
+                     slens = seq_lens[num_decodes:r_end].tolist()
++                    src_bt_cpu = src_bt[num_decodes:r_end].cpu()
++                    bt_cols = src_bt_cpu.shape[1]
+                     for idx_in_p, (s_idx, slen) in enumerate(zip(state_ids, slens)):
+                         if s_idx < 0 or slen <= 0:
+                             continue
+                         st.resident_bt[s_idx].zero_()
+                         last_page = ((slen - 1) // cr) // blk_sz
+-                        if 0 <= last_page < st.max_num_pages and last_page < src_bt.shape[1]:
+-                            r = num_decodes + idx_in_p
+-                            host_blk = int(src_bt[r, last_page].item())
++                        if 0 <= last_page < st.max_num_pages and last_page < bt_cols:
++                            host_blk = int(src_bt_cpu[idx_in_p, last_page].item())
+                             if host_blk > 0:
+                                 tail_blk = (
+                                     1
+@@ -1306,8 +1307,17 @@ class DSV41HostKVOffloadManager:
+ 
+         # Fetch unique_rows from Host RAM (1/4 UVA + AllGather when TP>1 and large)
+         u_i32 = unique_rows.to(dtype=torch.int32)
++        # Disable unsynchronized per-rank all_gather_into_tensor by default:
++        # 1-ULP BF16 differences across TP ranks can produce slightly different
++        # sparse Top-512 unique_rows counts, deadlocking NCCL _ALLGATHER_BASE
++        # (and silently fetching wrong KV rows even if counts match). Direct
++        # per-rank UVA hisparse_gather_compact is exact, lock-free, and ~20us.
++        allow_dist_ag = (
++            os.environ.get("VLLM_DSV41_HOST_KV_PREFILL_ALLGATHER", "0") == "1"
++        )
+         if (
+-            distributed
++            allow_dist_ag
++            and distributed
+             and self.tp_size > 1
+             and self.tp_group is not None
+             and num_unique >= PREFILL_ALLGATHER_MIN_ROWS
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/row_shard.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/row_shard.py
+index cdec5d5..c65a906 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/row_shard.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/row_shard.py
+@@ -100,7 +100,6 @@ def prefill_row_sharding_supported(
+         and dcp_world_size == 1
+         and not use_pcp
+         and tp_size > 1
+-        and not envs.VLLM_DISABLE_PYNCCL
+         and not envs.VLLM_USE_NCCL_SYMM_MEM
+         and not envs.VLLM_BATCH_INVARIANT
+         and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
+diff --git a/vllm/v1/core/sched/dsv41_fixed_policy.py b/vllm/v1/core/sched/dsv41_fixed_policy.py
+index ee52171..e46c37a 100644
+--- a/vllm/v1/core/sched/dsv41_fixed_policy.py
++++ b/vllm/v1/core/sched/dsv41_fixed_policy.py
+@@ -348,8 +348,11 @@ class FixedHistoryPolicy:
+                     else max(min_pos, cur_ks[i])
+                     for i in range(b_cnt)
+                 ]
++                uniform_only = (
++                    os.environ.get("VLLM_DSV41_COHORT_UNIFORM_K", "0") == "1"
++                )
+                 cands: list[list[int]] = []
+-                if allowed_pos:
++                if allowed_pos and not uniform_only:
+                     cands.append(mix_pos)
+                 obs_cnt = sum(
+                     1
+@@ -381,10 +384,13 @@ class FixedHistoryPolicy:
+                         )
+                     best_cand = max(cands, key=_batch_tps)
+                     # Evaluate against retained prev_ks (if all in-graph) to prevent jitter.
+-                    prev_in_graph = all(
+-                        (not self.graph_index.enabled)
+-                        or self.graph_index.in_graph(concurrency, kv)
+-                        for kv in prev_ks
++                    prev_in_graph = (
++                        (not uniform_only or len(set(prev_ks)) <= 1)
++                        and all(
++                            (not self.graph_index.enabled)
++                            or self.graph_index.in_graph(concurrency, kv)
++                            for kv in prev_ks
++                        )
+                     )
+                     if prev_in_graph and _batch_tps(best_cand) <= _batch_tps(prev_ks) * 1.015:
+                         chosen_ks = [
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index d3b799a..11b4fe1 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable
+@@ -442,6 +443,17 @@ class Scheduler(SchedulerInterface):
+         # prefill batch fully drained the waiting queue. Prefill throttling
+         # is disabled in this case.
+         self.prefill_capacity_bound = False
++        self._protect_decode_always = (
++            os.environ.get("VLLM_DSV41_PROTECT_DECODE_ALWAYS", "0") == "1"
++        )
++        self._waiting_reserve_tokens = max(
++            0, int(os.environ.get("VLLM_DSV41_WAITING_RESERVE_TOKENS", "0") or 0)
++        )
++        self._waiting_reserve_blocked = False
++        self._last_waiting_sig: tuple[object, ...] = ()
++        self._sjf_prefill = (
++            os.environ.get("VLLM_DSV41_SJF_PREFILL", "0") == "1"
++        )
+         self.scheduler_reserve_full_isl = (
+             self.scheduler_config.scheduler_reserve_full_isl
+         )
+@@ -818,7 +830,8 @@ class Scheduler(SchedulerInterface):
+         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
+         # all prefill compute unless saturated.
+         defer_prefills = (
+-            throttle_prefills and not self.prefill_capacity_bound
++            throttle_prefills
++            and (self._protect_decode_always or not self.prefill_capacity_bound)
+         ) and any(not r.is_prefill_chunk for r in self.running)
+ 
+         history_limits = {}
+@@ -844,13 +857,20 @@ class Scheduler(SchedulerInterface):
+                     )()
+                 ]
+                 num_running, num_waiting = self.get_request_counts()
+-                history_limits.update(
+-                    self.dsv41_history_policy.choose(
+-                        eligible,
+-                        min(self.max_num_running_reqs, num_running + num_waiting),
+-                        self.running,
+-                    )
++                chosen_map = self.dsv41_history_policy.choose(
++                    eligible,
++                    min(self.max_num_running_reqs, num_running + num_waiting),
++                    self.running,
+                 )
++                history_limits.update(chosen_map)
++                if (
++                    chosen_map
++                    and len(history_limits) >= 2
++                    and os.environ.get("VLLM_DSV41_COHORT_UNIFORM_K", "0") == "1"
++                ):
++                    u_k = next(iter(chosen_map.values()))
++                    for rid_k in list(history_limits):
++                        history_limits[rid_k] = u_k
+ 
+         # `long_prefill_token_threshold` exists to stop a long prefill from
+         # starving other requests of the token budget. When it is the only
+@@ -869,6 +889,44 @@ class Scheduler(SchedulerInterface):
+                 long_prefill_token_threshold, input_budget // num_eligible_reqs
+             )
+ 
++        waiting_head_id = next(
++            (next(iter(q)).request_id for q in (self.kv_holding_waiting, self.async_kv_waiting, self.waiting) if q),
++            None,
++        )
++        waiting_window_ids = tuple(
++            r.request_id for r in itertools.islice(self.waiting, 16)
++        )
++        waiting_sig = (num_waiting, len(self.waiting), waiting_head_id, waiting_window_ids)
++        if self.finished_req_ids or waiting_sig != self._last_waiting_sig:
++            self._waiting_reserve_blocked = False
++            self._last_waiting_sig = waiting_sig
++        active_waiting_reserve = (
++            self._waiting_reserve_tokens
++            if (
++                self._waiting_reserve_tokens > 0
++                and not defer_prefills
++                and num_waiting > 0
++                and not self._waiting_reserve_blocked
++            )
++            else 0
++        )
++        running_prefills_scheduled = 0
++        if self._sjf_prefill and not defer_prefills and len(self.running) > 1:
++            # Schedule active decodes first (preserving FCFS tail-preemption
++            # safety so mid-decode streams are never skipped or tail-popped),
++            # then order in-progress cold prefills by shortest remaining
++            # prompt tokens (SRPT/SJF) so 4K-50K prompts never starve behind
++            # 4x 200K+ cold behemoths.
++            self.running.sort(
++                key=lambda r: (
++                    1 if r.is_prefill_chunk else 0,
++                    max(0, r.num_prompt_tokens - r.num_computed_tokens)
++                    if r.is_prefill_chunk
++                    else 0,
++                    r.arrival_time,
++                )
++            )
++
+         # First, schedule the RUNNING requests.
+         req_index = 0
+         while req_index < len(self.running) and token_budget > 0:
+@@ -895,6 +953,15 @@ class Scheduler(SchedulerInterface):
+                 req_index += 1
+                 continue
+ 
++            if (
++                active_waiting_reserve > 0
++                and request.is_prefill_chunk
++                and running_prefills_scheduled > 0
++                and token_budget <= active_waiting_reserve
++            ):
++                req_index += 1
++                continue
++
+             if self._ec_transfer_pending(
+                 request, request.num_computed_tokens - request.num_output_placeholders
+             ):
+@@ -925,6 +992,17 @@ class Scheduler(SchedulerInterface):
+             num_new_tokens = min(
+                 num_new_tokens, token_budget, input_budget - draft_slots
+             )
++            if (
++                active_waiting_reserve > 0
++                and request.is_prefill_chunk
++                and running_prefills_scheduled > 0
++                and token_budget - num_new_tokens < active_waiting_reserve
++            ):
++                avail_prefill = token_budget - active_waiting_reserve
++                if avail_prefill < 128:
++                    req_index += 1
++                    continue
++                num_new_tokens = (avail_prefill // 128) * 128
+ 
+             # Make sure the input position does not exceed the max model len.
+             # This is necessary when using spec decoding.
+@@ -1107,6 +1185,8 @@ class Scheduler(SchedulerInterface):
+             # Schedule the request.
+             scheduled_running_reqs.append(request)
+             prefill_scheduled |= request.is_prefill_chunk
++            if request.is_prefill_chunk:
++                running_prefills_scheduled += 1
+             request_id = request.request_id
+             req_to_new_blocks[request_id] = new_blocks
+             num_scheduled_tokens[request_id] = num_new_tokens
+@@ -1825,6 +1905,17 @@ class Scheduler(SchedulerInterface):
+             if not defer_prefills:
+                 _, num_waiting = self.get_request_counts()
+                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
++            if active_waiting_reserve > 0:
++                has_pending_lookup = any(
++                    r.status != RequestStatus.WAITING
++                    for q in (self.kv_holding_waiting, self.async_kv_waiting, self.waiting)
++                    for r in q
++                )
++                self._waiting_reserve_blocked = (
++                    not scheduled_new_reqs
++                    and not step_started_kv_loads
++                    and not has_pending_lookup
++                )
+ 
+         # Check if the scheduling constraints are satisfied.
+         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+@@ -1916,6 +2007,27 @@ class Scheduler(SchedulerInterface):
+             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                 len(num_scheduled_tokens)
+             ]
++        if (
++            drafts_needed
++            and num_spec_tokens_to_schedule >= 1
++            and self.dsv41_history_policy is not None
++            and self.dsv41_history_policy.graph_index.enabled
++            and len(self.running) >= 2
++        ):
++            # P2: Cap DSpark draft steps to max width verifiable in-graph at
++            # upcoming concurrency (with 1-request finish slack). Eliminates
++            # wasted 600K-context serial draft steps when c>=12 (k<=2),
++            # c>=18 (k<=1), or c>=34 (k=0), even with structured outputs.
++            allow_k0 = os.environ.get("VLLM_DSV41_ALLOW_K0", "0") == "1"
++            next_conc = max(1, len(self.running) - 1)
++            graph_cap_k = self.dsv41_history_policy.graph_index.max_k_in_graph(
++                next_conc, allow_k0
++            )
++            if graph_cap_k <= 0:
++                drafts_needed = False
++                num_spec_tokens_to_schedule = 0
++            elif graph_cap_k < num_spec_tokens_to_schedule:
++                num_spec_tokens_to_schedule = graph_cap_k
+         if (
+             drafts_needed
+             and num_spec_tokens_to_schedule >= 1
+@@ -3156,10 +3268,21 @@ class Scheduler(SchedulerInterface):
+         if len(slots) < 2:
+             return
+ 
+-        # Deepest cached prefix first, arrival order breaking ties.
++        # Deepest cached prefix first (or shortest remaining uncached tokens
++        # first when SJF prefill is active), arrival order breaking ties.
+         get_num_cached = self.kv_cache_manager.get_num_cached_tokens
+         cached = {i: get_num_cached(head[i]) for i in slots}
+-        order = sorted(slots, key=lambda i: (-cached[i], i))
++        if self._sjf_prefill:
++            order = sorted(
++                slots,
++                key=lambda i: (
++                    max(0, head[i].num_prompt_tokens - cached[i]),
++                    -cached[i],
++                    i,
++                ),
++            )
++        else:
++            order = sorted(slots, key=lambda i: (-cached[i], i))
+         if order == slots:
+             return
+ 

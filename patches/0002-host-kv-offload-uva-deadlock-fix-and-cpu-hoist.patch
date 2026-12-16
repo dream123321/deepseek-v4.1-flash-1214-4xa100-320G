@@ -1,0 +1,42 @@
+diff --git a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py
+index 1f8b368..b655d7d 100644
+--- a/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py
++++ b/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py
+@@ -1010,14 +1010,15 @@ class DSV41HostKVOffloadManager:
+                 if r_end > num_decodes:
+                     state_ids = self.request_state_indices[num_decodes:r_end].tolist()
+                     slens = seq_lens[num_decodes:r_end].tolist()
++                    src_bt_cpu = src_bt[num_decodes:r_end].cpu()
++                    bt_cols = src_bt_cpu.shape[1]
+                     for idx_in_p, (s_idx, slen) in enumerate(zip(state_ids, slens)):
+                         if s_idx < 0 or slen <= 0:
+                             continue
+                         st.resident_bt[s_idx].zero_()
+                         last_page = ((slen - 1) // cr) // blk_sz
+-                        if 0 <= last_page < st.max_num_pages and last_page < src_bt.shape[1]:
+-                            r = num_decodes + idx_in_p
+-                            host_blk = int(src_bt[r, last_page].item())
++                        if 0 <= last_page < st.max_num_pages and last_page < bt_cols:
++                            host_blk = int(src_bt_cpu[idx_in_p, last_page].item())
+                             if host_blk > 0:
+                                 tail_blk = (
+                                     1
+@@ -1306,8 +1307,17 @@ class DSV41HostKVOffloadManager:
+ 
+         # Fetch unique_rows from Host RAM (1/4 UVA + AllGather when TP>1 and large)
+         u_i32 = unique_rows.to(dtype=torch.int32)
++        # Disable unsynchronized per-rank all_gather_into_tensor by default:
++        # 1-ULP BF16 differences across TP ranks can produce slightly different
++        # sparse Top-512 unique_rows counts, deadlocking NCCL _ALLGATHER_BASE
++        # (and silently fetching wrong KV rows even if counts match). Direct
++        # per-rank UVA hisparse_gather_compact is exact, lock-free, and ~20us.
++        allow_dist_ag = (
++            os.environ.get("VLLM_DSV41_HOST_KV_PREFILL_ALLGATHER", "0") == "1"
++        )
+         if (
+-            distributed
++            allow_dist_ag
++            and distributed
+             and self.tp_size > 1
+             and self.tp_group is not None
+             and num_unique >= PREFILL_ALLGATHER_MIN_ROWS
