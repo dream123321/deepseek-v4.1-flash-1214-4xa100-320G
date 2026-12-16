@@ -1,4 +1,19 @@
-# DeepSeek-V4.1-Flash-1214 on 4×A100-80GB (320 GB VRAM)：高缓存 · 高 Prefill · 高 Decode 全精度生产部署方案
+<div align="center">
+
+# DeepSeek-V4.1-Flash-1214 on 4×A100-80GB (320 GB VRAM)
+
+### 高缓存 · 高 Prefill · 高 Decode 全精度生产部署方案
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![GPUs](https://img.shields.io/badge/GPU-4%C3%97A100--80GB_(320GB)-76B900.svg)](#五硬件要求与快速部署指南)
+[![Context](https://img.shields.io/badge/Context-1M_Tokens-orange.svg)](#三真实生产典型场景实测速度单日-2146-亿-token-匿名实录)
+[![LMCache](https://img.shields.io/badge/L2_Cache-256_GiB_(0_VRAM)-purple.svg)](#一三大核心能力总览高缓存--高-prefill--高-decode)
+
+**简体中文** &nbsp;|&nbsp; [**English**](README_EN.md)
+
+</div>
+
+---
 
 在 **仅 4 张 NVIDIA A100-SXM4-80GB（合计 320 GB 显存，NVSwitch NV12）** 上，以 **100% 官方原版全精度权重（`DeepSeek-V4.1-Flash-1214`，510.3 GB，无任何二次量化或裁剪）** 稳定运行 **单路 1M 上下文、64 路并发、多模态视觉 + `/v1/responses` 结构化输出 + DSpark-5 投机解码** 的高吞吐推理方案。
 
@@ -159,7 +174,8 @@ python3 benchmarks/bench_high_prefill_and_decode.py \
 
 ```text
 deepseek-v4.1-flash-1214-4xa100-320G/
-├── README.md                                                          # 完整架构、实测基准与部署指南
+├── README.md                                                          # 中文版完整架构、实测基准与部署指南
+├── README_EN.md                                                       # 英文版完整文档（顶部一键切换）
 ├── LICENSE                                                            # Apache-2.0 开源协议
 ├── NOTICE                                                             # 上游开源项目版权与致谢声明
 ├── patches/
