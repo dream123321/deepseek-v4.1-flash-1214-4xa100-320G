@@ -290,7 +290,7 @@ index ee52171..e46c37a 100644
                      if prev_in_graph and _batch_tps(best_cand) <= _batch_tps(prev_ks) * 1.015:
                          chosen_ks = [
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index d3b799a..11b4fe1 100644
+index d3b799a..98d57aa 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
 @@ -1,6 +1,7 @@
@@ -514,3 +514,44 @@ index d3b799a..11b4fe1 100644
          if order == slots:
              return
  
+@@ -4126,19 +4249,35 @@ class Scheduler(SchedulerInterface):
+         # KV Connector:: update recv and send status from last step.
+         for req_id in kv_connector_output.finished_recving or ():
+             logger.debug("Finished recving KV transfer for request %s", req_id)
+-            assert req_id in self.requests
+-            req = self.requests[req_id]
++            req = self.requests.get(req_id)
++            if req is None:
++                self._aborted_kv_loads.discard(req_id)
++                self.finished_recving_kv_req_ids.discard(req_id)
++                logger.warning(
++                    "Ignoring finished_recving callback for already-freed "
++                    "request %s (likely finished/aborted earlier in step).",
++                    req_id,
++                )
++                continue
+             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                 self.finished_recving_kv_req_ids.add(req_id)
+                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+             else:
+                 assert RequestStatus.is_finished(req.status)
+                 self._aborted_kv_loads.discard(req_id)
+-                self._free_blocks(self.requests[req_id])
++                self._free_blocks(req)
+         for req_id in kv_connector_output.finished_sending or ():
+             logger.debug("Finished sending KV transfer for request %s", req_id)
+-            assert req_id in self.requests
+-            self._free_blocks(self.requests[req_id])
++            req = self.requests.get(req_id)
++            if req is None:
++                self._aborted_kv_loads.discard(req_id)
++                logger.warning(
++                    "Ignoring finished_sending callback for already-freed "
++                    "request %s (likely freed by finished_recving/abort).",
++                    req_id,
++                )
++                continue
++            self._free_blocks(req)
+ 
+     def _update_requests_with_invalid_blocks(
+         self,
