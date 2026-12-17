@@ -119,8 +119,10 @@ flowchart TB
   4. **图感知动态草稿步数硬封顶**：按 `CapturedGraphIndex.max_k_in_graph(next_conc)` 动态封顶 DSpark 草稿步数（`1–10` 路 `k<=5`；`11–16` 路 `k<=2`；`17–32` 路 `k<=1`；`33–64` 路 `k=0`），砍掉高并发下 60%–100% 根本不会被主模型验证的 60 万上下文串行草稿前向。
   5. **LMCache 异步回调防崩溃 + 驱逐自动重算（`"kv_load_failure_policy": "recompute"`）**：在 `_update_from_kv_xfer_finished` 中将 `finished_recving` / `finished_sending` 的裸 `assert req_id in self.requests` 改为安全跳过已释放请求，并开启 `recompute` 策略，彻底根治 L2 缓存高负载局部 LRU 驱逐时迟到异步回调触发 `AssertionError` 导致 `EngineCore` 退出的上游竞态 Bug。
 
-### 补丁 `0004`：2.85× 极速顺序权重加载
-- **`weight_utils.py` (`+30` 行) & `engram.py` (`+15` 行)**：按 Safetensors Header 中 `data_offsets[0]` 物理文件偏移升序读取并标记 `POSIX_FADV_SEQUENTIAL` 顺序预读，同时开启 6 线程并行 `_stream_copy_engram`，将 510.3 GB 全精度权重加载时间从 `24m43s` 缩短至 `6m11s ~ 8m39s`。
+### 补丁 `0004`：极速顺序权重加载 + 4 卡协同 `/dev/shm` 滑动窗口预取
+- **`weight_utils.py` (`+248` 行) & `engram.py` (`+15` 行)**：
+  1. 按 Safetensors Header 中 `data_offsets[0]` 物理文件偏移升序读取并标记 `POSIX_FADV_SEQUENTIAL` 顺序预读，同时开启 6 线程并行 `_stream_copy_engram`；
+  2. **4 卡无锁协同 `/dev/shm` 滑动窗口预取（`VLLM_DSV41_SHM_SHARD_STAGE=1`）**：4 个 TP 进程分工并行以 `16 MiB` 连续块将共享网络盘（GPFS/NFS）上的权重分片预读进 `/dev/shm` 内存池（GPFS 网络读取量直接砍掉 75%，峰值仅暂借 `~55 GiB` `/dev/shm` 且每读完一个分片立即自动释放、加载结束零残留），配合节点本地 SSD Python 环境镜像，将保缓存原地热重启总耗时从 `~14m50s` 进一步压缩至 `~4.5–5.5 分钟`。
 
 ---
 

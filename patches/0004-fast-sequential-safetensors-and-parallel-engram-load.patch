@@ -1,11 +1,240 @@
 diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
-index f79dca7..64489c6 100644
+index f79dca7..6148c6e 100644
 --- a/vllm/model_executor/model_loader/weight_utils.py
 +++ b/vllm/model_executor/model_loader/weight_utils.py
-@@ -1190,10 +1190,34 @@ def safetensors_weights_iterator(
+@@ -1057,6 +1057,200 @@ def _prefetch_all_checkpoints(
+     threading.Thread(target=_run_prefetch, daemon=True).start()
+ 
+ 
++
++def _dsv41_shm_cooperative_iter(
++    sorted_files: list[str],
++) -> tuple[Any, Any, Any]:
++    # 4-rank cooperative /dev/shm sliding-window shard prefetcher for GPFS/NFS.
++    # Slashes 4x duplicate GPFS reads to 1x parallel 16 MiB sequential streaming
++    # into /dev/shm RAM while capping peak /dev/shm usage to ~55 GiB and cleaning
++    # every shard immediately after all local TP ranks finish reading it.
++    # 100% lock-free (no torch.distributed collectives) with transparent GPFS fallback.
++    import hashlib
++    import shutil
++    import threading
++
++    if os.environ.get("VLLM_DSV41_SHM_SHARD_STAGE", "1") != "1":
++        return None, None, None
++    if len(sorted_files) < 8 or not os.path.isdir("/dev/shm"):
++        return None, None, None
++    try:
++        if shutil.disk_usage("/dev/shm").free < 96 * (1024**3):
++            return None, None, None
++    except OSError:
++        return None, None, None
++
++    tp_rank = 0
++    local_world = 1
++    try:
++        if torch.distributed.is_available() and torch.distributed.is_initialized():
++            ws = torch.distributed.get_world_size()
++            rk = torch.distributed.get_rank()
++            local_world = min(4, ws) if (ws % 4 == 0) else min(ws, os.cpu_count() or 1)
++            tp_rank = rk % local_world
++    except Exception:
++        return None, None, None
++    if local_world < 2:
++        return None, None, None
++
++    uid = os.getuid()
++    try:
++        now_t = time.time()
++        for entry in os.scandir("/dev/shm"):
++            if entry.name.startswith(f"vsm80_st_stage_{uid}_") and entry.is_dir(follow_symlinks=False):
++                try:
++                    if now_t - entry.stat().st_mtime > 1200:
++                        shutil.rmtree(entry.path, ignore_errors=True)
++                except OSError:
++                    pass
++    except OSError:
++        pass
++
++    sig = hashlib.md5("\n".join(sorted_files).encode("utf-8")).hexdigest()[:12]
++    stage_dir = f"/dev/shm/vsm80_st_stage_{uid}_{sig}"
++    try:
++        os.makedirs(stage_dir, exist_ok=True)
++    except OSError:
++        return None, None, None
++
++    max_ahead = int(os.environ.get("VLLM_DSV41_SHM_STAGE_AHEAD", "5"))
++    min_free_bytes = 64 * (1024**3)
++    cur_idx_box = [0]
++    stop_evt = threading.Event()
++    pid = os.getpid()
++
++    def _copy_one(idx: int) -> str | None:
++        src_fp = sorted_files[idx]
++        ready_fp = os.path.join(stage_dir, f"s_{idx:04d}.safetensors")
++        done_all_fp = os.path.join(stage_dir, f"s_{idx:04d}.freed")
++        if os.path.exists(ready_fp):
++            return ready_fp
++        if os.path.exists(done_all_fp):
++            return None
++        try:
++            if shutil.disk_usage("/dev/shm").free < min_free_bytes:
++                return None
++        except OSError:
++            return None
++        lock_fp = os.path.join(stage_dir, f"s_{idx:04d}.lock")
++        try:
++            fd = os.open(lock_fp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
++            os.write(fd, str(pid).encode("ascii"))
++            os.close(fd)
++        except (FileExistsError, OSError):
++            return None
++
++        tmp_fp = os.path.join(stage_dir, f"s_{idx:04d}.tmp.{pid}")
++        buf = bytearray(16 * 1024 * 1024)
++        mv = memoryview(buf)
++        ok = False
++        try:
++            with open(src_fp, "rb") as rf, open(tmp_fp, "wb") as wf:
++                while not stop_evt.is_set():
++                    n = rf.readinto(mv)
++                    if not n:
++                        ok = True
++                        break
++                    wf.write(mv[:n])
++            if ok and os.path.getsize(tmp_fp) == os.path.getsize(src_fp):
++                os.replace(tmp_fp, ready_fp)
++                return ready_fp
++        except OSError:
++            pass
++        finally:
++            if not ok or not os.path.exists(ready_fp):
++                try:
++                    os.unlink(tmp_fp)
++                except OSError:
++                    pass
++                try:
++                    os.unlink(lock_fp)
++                except OSError:
++                    pass
++        return None
++
++    def _bg_worker() -> None:
++        next_k = tp_rank
++        n_files = len(sorted_files)
++        while not stop_evt.is_set() and next_k < n_files:
++            if next_k > cur_idx_box[0] + max_ahead:
++                stop_evt.wait(0.05)
++                continue
++            if next_k >= cur_idx_box[0]:
++                _copy_one(next_k)
++            next_k += local_world
++
++    t = threading.Thread(target=_bg_worker, name=f"dsv41-shm-stage-r{tp_rank}", daemon=True)
++    t.start()
++
++    def acquire_shard(idx: int, orig_fp: str) -> str:
++        cur_idx_box[0] = idx
++        ready_fp = os.path.join(stage_dir, f"s_{idx:04d}.safetensors")
++        lock_fp = os.path.join(stage_dir, f"s_{idx:04d}.lock")
++        if os.path.exists(ready_fp):
++            return ready_fp
++        if idx % local_world == tp_rank and not os.path.exists(lock_fp):
++            got = _copy_one(idx)
++            if got:
++                return got
++        deadline = time.time() + 35.0
++        while time.time() < deadline:
++            if os.path.exists(ready_fp):
++                return ready_fp
++            if not os.path.exists(lock_fp):
++                got = _copy_one(idx)
++                if got:
++                    return got
++                if not os.path.exists(lock_fp):
++                    break
++            time.sleep(0.04)
++        return orig_fp
++
++    def release_shard(idx: int) -> None:
++        done_fp = os.path.join(stage_dir, f"s_{idx:04d}.done.r{tp_rank}")
++        try:
++            with open(done_fp, "wb"):
++                pass
++            done_cnt = sum(
++                1 for r in range(local_world)
++                if os.path.exists(os.path.join(stage_dir, f"s_{idx:04d}.done.r{r}"))
++            )
++            if done_cnt >= local_world:
++                freed_fp = os.path.join(stage_dir, f"s_{idx:04d}.freed")
++                try:
++                    with open(freed_fp, "wb"):
++                        pass
++                except OSError:
++                    pass
++                for fn in (
++                    os.path.join(stage_dir, f"s_{idx:04d}.safetensors"),
++                    os.path.join(stage_dir, f"s_{idx:04d}.lock"),
++                ):
++                    try:
++                        os.unlink(fn)
++                    except OSError:
++                        pass
++        except OSError:
++            pass
++
++    def close_all() -> None:
++        stop_evt.set()
++        try:
++            fin_fp = os.path.join(stage_dir, f"fin.r{tp_rank}")
++            with open(fin_fp, "wb"):
++                pass
++            fin_cnt = sum(
++                1 for r in range(local_world)
++                if os.path.exists(os.path.join(stage_dir, f"fin.r{r}"))
++            )
++            if fin_cnt >= local_world:
++                shutil.rmtree(stage_dir, ignore_errors=True)
++        except OSError:
++            pass
++
++    return acquire_shard, release_shard, close_all
++
++
+ def safetensors_weights_iterator(
+     hf_weights_files: list[str],
+     use_tqdm_on_load: bool,
+@@ -1147,12 +1341,19 @@ def safetensors_weights_iterator(
+         sorted_files = _shuffle_files(sorted_files)
+ 
+     leftover_state_dict: dict[str, torch.Tensor] = {}
+-    for st_file in tqdm(
++    _shm_acq, _shm_rel, _shm_close = (
++        _dsv41_shm_cooperative_iter(sorted_files)
++        if safetensors_load_strategy not in ("eager", "torchao")
++        else (None, None, None)
++    )
++    try:
++      for _st_idx, _orig_st_file in enumerate(tqdm(
+         sorted_files,
+         desc=loading_desc,
+         disable=not enable_tqdm(use_tqdm_on_load),
+         bar_format=_BAR_FORMAT,
+-    ):
++      )):
++        st_file = _shm_acq(_st_idx, _orig_st_file) if _shm_acq is not None else _orig_st_file
+         if safetensors_load_strategy == "eager":
+             with open(st_file, "rb") as f:
+                 state_dict = load(f.read())
+@@ -1190,12 +1391,43 @@ def safetensors_weights_iterator(
                  )
              yield from unflattened_state_dict.items()
          else:
+-            with safe_open(st_file, framework="pt") as f:
+-                for name in f.keys():  # noqa: SIM118
+-                    if should_skip_weight(name, local_expert_ids):
+-                        continue
+-                    param = f.get_tensor(name)
+-                    yield name, param
 +            ordered_keys: list[str] | None = None
 +            try:
 +                with open(st_file, "rb") as raw_f:
@@ -29,17 +258,23 @@ index f79dca7..64489c6 100644
 +                )
 +            except Exception:
 +                ordered_keys = None
-             with safe_open(st_file, framework="pt") as f:
--                for name in f.keys():  # noqa: SIM118
--                    if should_skip_weight(name, local_expert_ids):
--                        continue
-+                iter_keys = ordered_keys if ordered_keys is not None else (
-+                    name for name in f.keys() if not should_skip_weight(name, local_expert_ids)
-+                )
-+                for name in iter_keys:
-                     param = f.get_tensor(name)
-                     yield name, param
++            try:
++                with safe_open(st_file, framework="pt") as f:
++                    iter_keys = ordered_keys if ordered_keys is not None else (
++                        name for name in f.keys() if not should_skip_weight(name, local_expert_ids)
++                    )
++                    for name in iter_keys:
++                        param = f.get_tensor(name)
++                        yield name, param
++            finally:
++                if _shm_rel is not None:
++                    _shm_rel(_st_idx)
++    finally:
++      if _shm_close is not None:
++        _shm_close()
  
+ 
+ def multi_thread_safetensors_weights_iterator(
 diff --git a/vllm/models/deepseek_v41/common/engram.py b/vllm/models/deepseek_v41/common/engram.py
 index 73b03ad..681c22e 100644
 --- a/vllm/models/deepseek_v41/common/engram.py

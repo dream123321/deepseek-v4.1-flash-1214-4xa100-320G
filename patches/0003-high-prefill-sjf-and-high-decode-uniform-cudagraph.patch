@@ -1,3 +1,16 @@
+diff --git a/vllm/config/kv_transfer.py b/vllm/config/kv_transfer.py
+index 656f6c6..891c6cb 100644
+--- a/vllm/config/kv_transfer.py
++++ b/vllm/config/kv_transfer.py
+@@ -114,7 +114,7 @@ class KVTransferConfig:
+     enable_permute_local_kv: bool = False
+     """Experiment feature flag to enable HND to NHD KV Transfer"""
+ 
+-    kv_load_failure_policy: Literal["recompute", "fail"] = "fail"
++    kv_load_failure_policy: Literal["recompute", "fail"] = "recompute"
+     """Policy for handling KV cache load failures.
+     'recompute': reschedule the request to recompute failed blocks
+     'fail': immediately fail the request with an error finish reason (default)"""
 diff --git a/vllm/v1/core/sched/dsv41_fixed_policy.py b/vllm/v1/core/sched/dsv41_fixed_policy.py
 index ee52171..e46c37a 100644
 --- a/vllm/v1/core/sched/dsv41_fixed_policy.py

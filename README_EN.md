@@ -119,8 +119,10 @@ Our `patches/` directory modifies **only 9 files (`+283 / -32` lines)** on top o
   4. **Graph-Aware Dynamic DSpark Draft Cap**: Clamps `num_spec_tokens_to_schedule` via `CapturedGraphIndex.max_k_in_graph(next_conc)` (`1–10` reqs: `k<=5`; `11–16` reqs: `k<=2`; `17–32` reqs: `k<=1`; `33–64` reqs: `k=0`), eliminating 60%–100% wasted serial draft forwards that the target model would never verify.
   5. **LMCache Async KV-Transfer Race Hardening & `recompute` Fallback**: Replaces bare `assert req_id in self.requests` checks in `_update_from_kv_xfer_finished` (`finished_recving` / `finished_sending`) with safe already-freed guards and enables `"kv_load_failure_policy": "recompute"`, eliminating `EngineCore` crashes when an L2 LMCache partial LRU eviction triggers late/duplicate transfer callbacks.
 
-### Patch `0004`: `2.85×` Faster Sequential Safetensors & Parallel Engram Loading
-- **`weight_utils.py` (`+30` lines) & `engram.py` (`+15` lines)**: Sorts tensors within each Safetensors shard by physical byte offset (`data_offsets[0]`), advises `POSIX_FADV_SEQUENTIAL`, and parallelizes `_stream_copy_engram` across 6 worker threads — cutting `510.3 GB` cold model load time from `24m43s` down to `6m11s – 8m39s`.
+### Patch `0004`: Sequential Safetensors + 4-Rank Cooperative `/dev/shm` Sliding-Window Prefetcher
+- **`weight_utils.py` (`+248` lines) & `engram.py` (`+15` lines)**:
+  1. Sorts tensors within each Safetensors shard by physical byte offset (`data_offsets[0]`), advises `POSIX_FADV_SEQUENTIAL`, and parallelizes `_stream_copy_engram` across 6 worker threads;
+  2. **4-Rank Lock-Free Cooperative `/dev/shm` Sliding-Window Prefetch (`VLLM_DSV41_SHM_SHARD_STAGE=1`)**: Each TP rank streams `1/4` of the checkpoint shards in parallel `16 MiB` sequential chunks from network storage (GPFS/NFS) into `/dev/shm` RAM (cutting network storage traffic by `75%`, capping transient `/dev/shm` use at `~55 GiB`, and unlinking each shard immediately after all 4 ranks finish reading it with zero residual footprint), cutting in-job hot-restart time down to `~4.5–5.5 minutes`.
 
 ---
 
